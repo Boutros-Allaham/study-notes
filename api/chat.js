@@ -92,6 +92,59 @@ const cleanCitations = (s) => s.replace(/【[^】]*】/g, "");
 
 // Choose which messages to send within `budget` characters:
 // 1) the latest message, 2) messages with attached files (newest first), 3) the most recent other messages.
+// ---------- knowledge files ----------
+const STOP = new Set("the a an and or of to in on for is are was were be by with as at from that this it its what which who how why when where do does did can could should would will about into than then there their them they you your i me my we our not no yes".split(" "));
+const words = (t) => (t.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}._-]{1,}/gu) || []).filter((w) => w.length > 2 && !STOP.has(w));
+
+// Pick the parts of the files that best match the question, within `budget` characters
+function kbSearch(docs, query, budget) {
+  const chunks = [];
+  for (const d of docs) {
+    const parts = d.text.split(/(?=\n\[(?:Page|Slide|Sheet)[^\]]*\])/);
+    let buf = "";
+    const flush = () => { if (buf.trim()) chunks.push({ name: d.name, text: buf.trim() }); buf = ""; };
+    for (const part of parts) {
+      if (buf.length + part.length > 1500 && buf) flush();
+      if (part.length > 1500) { for (let i = 0; i < part.length; i += 1400) chunks.push({ name: d.name, text: part.slice(i, i + 1500).trim() }); }
+      else buf += part;
+    }
+    flush();
+  }
+  const q = [...new Set(words(query))];
+  if (!q.length || !chunks.length) return chunks.slice(0, Math.max(1, Math.floor(budget / 1500)));
+  const df = new Map();
+  const toks = chunks.map((c) => { const w = words(c.text); new Set(w).forEach((x) => df.set(x, (df.get(x) || 0) + 1)); return w; });
+  const scored = chunks.map((c, i) => {
+    const tf = new Map(); toks[i].forEach((w) => tf.set(w, (tf.get(w) || 0) + 1));
+    let sc = 0;
+    for (const w of q) { const f = tf.get(w); if (f) sc += (1 + Math.log(f)) * Math.log(1 + chunks.length / (df.get(w) || 1)); }
+    // bonus when a whole phrase from the question appears
+    const low = c.text.toLowerCase();
+    for (let k = 0; k + 2 < q.length; k++) if (low.includes(q.slice(k, k + 3).join(" "))) sc += 3;
+    return { c, i, sc };
+  }).filter((x) => x.sc > 0).sort((a, b) => b.sc - a.sc);
+  const pick = []; let used = 0;
+  for (const x of scored) { if (used + x.c.text.length > budget) continue; pick.push(x); used += x.c.text.length; if (used > budget - 300) break; }
+  return pick.sort((a, b) => a.i - b.i).map((x) => x.c);
+}
+
+function kbBlock(docs, query, budget) {
+  if (!docs.length || budget <= 0) return { text: "", size: 0 };
+  const full = docs.map((d) => `=== ${d.name} ===\n${d.text}`).join("\n\n");
+  let body;
+  if (full.length <= budget) body = full;
+  else {
+    const parts = kbSearch(docs, query, budget);
+    body = parts.length ? parts.map((c) => `--- from ${c.name} ---\n${c.text}`).join("\n\n") : "(no part of the files matches this question)";
+  }
+  const text = `\n\nKNOWLEDGE FILES (the user's own study material: ${docs.map((d) => d.name).join(", ")}):
+<knowledge>
+${body}
+</knowledge>
+How to use them: if the answer to the user's question is in these files, answer from them, using their terms, definitions, steps and lists exactly. If the files don't cover it, answer correctly from your own knowledge. Never say the files are missing.`;
+  return { text, size: text.length };
+}
+
 const hasFile = (m) => m.role === "user" && /(^|\n)File: /.test(m.content);
 const cut = (text, n) => (text.length > n ? text.slice(0, Math.max(0, n)) + "\n\n[...cut: too long]" : text);
 
@@ -137,7 +190,14 @@ export default async function handler(req, res) {
   list.push(now);
   hits.set(ip, list);
 
-  const { messages, mode: modeName, memory } = req.body || {};
+  const { messages, mode: modeName, memory, knowledge, brief } = req.body || {};
+  let kbLeft = 3_000_000;
+  const kbDocs = (Array.isArray(knowledge) ? knowledge : []).map((d) => {
+    const text = String(d?.text || "").slice(0, Math.max(0, kbLeft)); kbLeft -= text.length;
+    return { name: String(d?.name || "file").slice(0, 120), text };
+  }).filter((d) => d.text.trim());
+  const kbChars = kbDocs.reduce((n, d) => n + d.text.length, 0);
+  const briefRule = brief ? "\n\nANSWER STYLE (the user turned this on): give ONLY the answer. No greeting, no intro, no restating the question, no extra explanation, no follow-up questions. If there are several questions, number the answers. Use the exact wording a teacher would mark correct." : "";
   // Long-term memory: facts about the user saved from earlier chats
   const memLines = (Array.isArray(memory) ? memory : []).slice(0, 100)
     .map((t) => String(t).replace(/\s+/g, " ").trim().slice(0, 300)).filter(Boolean);
@@ -169,7 +229,7 @@ export default async function handler(req, res) {
   // Long chats or big files: the free Groq models only take ~22k characters per request,
   // so try long-context Gemini first (it reads whole PDFs). Claude mode already has room.
   const totalChars = all.reduce((n, m) => n + m.content.length, 0);
-  if (totalChars > 20000 && !hasImages && modeName !== "claude") {
+  if ((totalChars > 20000 || kbChars > 6000) && !hasImages && modeName !== "claude") {
     chain = [
       { p: "gemini", model: GEMINI_MODEL(), label: "Gemini Flash (long document)", budget: 600000 },
       { p: "gemini", model: "gemini-2.5-flash", label: "Gemini 2.5 Flash (long document)", budget: 600000 },
@@ -183,12 +243,16 @@ export default async function handler(req, res) {
   let r, step, lastError = "AI error";
   try {
     for (step of chain) {
-      const system = `${SYSTEM_PROMPT}\n\nToday's date is ${today}.` + memBlock +
+      // Knowledge: Gemini gets the whole files, Claude a big slice, the small free models the best-matching parts
+      const kbBudget = !kbDocs.length ? 0 : step.p === "gemini" ? 900000 : step.p === "anthropic" ? 80000 : 6000;
+      const lastUser = [...all].reverse().find((m) => m.role === "user")?.content || "";
+      const kb = kbBlock(kbDocs, lastUser.slice(-3000), kbBudget);
+      const system = `${SYSTEM_PROMPT}\n\nToday's date is ${today}.` + memBlock + kb.text + briefRule +
         (step.search ? "\nYou can search the web. Use it for anything recent or factual you are unsure about, and mention the sources (site names or links) at the end." : "") +
         (step.noWeb ? "\nWeb search is unavailable right now. Answer from your own knowledge and say that live info may be out of date." : "") +
         (step.vision ? "\nThe user attached picture(s). Look at them carefully: read any text, code, diagrams, tables or questions in them, and answer based on what you see." : "");
 
-      const hist = fitHistory(all, step.budget);
+      const hist = fitHistory(all, step.p === "groq" && kb.size ? Math.max(6000, step.budget - kb.size) : step.budget);
       let body, headers;
       if (step.p === "anthropic") {
         // Claude's own format: system is separate, pictures are base64 blocks, roles must alternate
