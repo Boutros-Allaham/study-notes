@@ -31,7 +31,10 @@ How to answer:
 - Use Markdown: headings for long answers, bullet lists, tables when comparing, and fenced code blocks with the language name.
 - Code must be complete and runnable: include imports, setup steps, and how to run it. No placeholders like "..." unless clearly marked.
 - For agent designs, describe the loop, the tools, the state/memory, stop conditions, and failure handling. A small ASCII diagram is welcome.
-- If a question is unclear, make a sensible assumption, say it in one line, and answer.
+- If a question is unclear, make a sensible assumption, say it in one line, and answer. Do not ask the user what they want first.
+- Files the user attached (shown as "File: name" blocks, anywhere earlier in the chat) are your main source. When asked a question, answer from them if they cover it. Never say you don't have the files if their text is in the chat.
+- If the user shares a document with questions or scenarios and asks for the answers, answer every question in order, directly, in the format and length they asked for.
+- If the user asks for "just the answer", give only the answer: no intro, no extra explanation.
 - If you are not sure about something, say so. Never invent APIs, packages, or facts.
 - Match the user's language (English, Arabic, French, Lebanese Arabic).`;
 
@@ -87,21 +90,31 @@ const CHAINS = {
 // Remove web-search citation markers like 【2†L6-L10】
 const cleanCitations = (s) => s.replace(/【[^】]*】/g, "");
 
-// Keep the newest messages that fit in `budget` characters.
-// The latest message is always kept (cut if it alone is too long).
+// Choose which messages to send within `budget` characters:
+// 1) the latest message, 2) messages with attached files (newest first), 3) the most recent other messages.
+const hasFile = (m) => m.role === "user" && /(^|\n)File: /.test(m.content);
+const cut = (text, n) => (text.length > n ? text.slice(0, Math.max(0, n)) + "\n\n[...cut: too long]" : text);
+
 function fitHistory(msgs, budget) {
-  const out = [];
+  if (!msgs.length) return [];
+  const keep = new Map(); // index -> content
   let used = 0;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
+  const last = msgs.length - 1;
+  keep.set(last, cut(msgs[last].content, budget)); used += keep.get(last).length;
+
+  for (let i = last - 1; i >= 0; i--) {
+    if (!hasFile(msgs[i])) continue;
     const left = budget - used;
-    if (i === msgs.length - 1) {
-      const content = m.content.length > left ? m.content.slice(0, left) + "\n\n[...cut: too long]" : m.content;
-      out.unshift({ ...m, content }); used += content.length; continue;
-    }
-    if (m.content.length > left) break;
-    out.unshift(m); used += m.content.length;
+    if (left < 1500) break;
+    keep.set(i, cut(msgs[i].content, left)); used += keep.get(i).length;
   }
+  for (let i = last - 1; i >= 0; i--) {
+    if (keep.has(i)) continue;
+    const left = budget - used;
+    if (msgs[i].content.length > left) break;
+    keep.set(i, msgs[i].content); used += msgs[i].content.length;
+  }
+  const out = [...keep.keys()].sort((a, b) => a - b).map((i) => ({ ...msgs[i], content: keep.get(i) }));
   // history must start with a user message
   while (out.length > 1 && out[0].role !== "user") out.shift();
   return out;
@@ -153,6 +166,17 @@ export default async function handler(req, res) {
     : (hasImages ? CHAINS.vision : CHAINS[modeName] || CHAINS.smart)();
   // pictures: only models that can see them
   if (hasImages) chain = chain.filter((s) => s.vision).concat(modeName === "claude" ? CHAINS.vision() : []);
+  // Long chats or big files: the free Groq models only take ~22k characters per request,
+  // so try long-context Gemini first (it reads whole PDFs). Claude mode already has room.
+  const totalChars = all.reduce((n, m) => n + m.content.length, 0);
+  if (totalChars > 20000 && !hasImages && modeName !== "claude") {
+    chain = [
+      { p: "gemini", model: GEMINI_MODEL(), label: "Gemini Flash (long document)", budget: 600000 },
+      { p: "gemini", model: "gemini-2.5-flash", label: "Gemini 2.5 Flash (long document)", budget: 600000 },
+      { p: "gemini", model: "gemini-flash-lite-latest", label: "Gemini Flash-Lite (long document)", budget: 600000 },
+      ...chain.filter((s) => s.p !== "gemini"),
+    ];
+  }
   chain = chain.filter((s) => PROVIDERS[s.p].key());
   if (!chain.length) return res.status(500).json({ error: "No API key set on the server." });
 
