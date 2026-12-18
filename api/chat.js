@@ -229,7 +229,8 @@ export default async function handler(req, res) {
   // Long chats or big files: the free Groq models only take ~22k characters per request,
   // so try long-context Gemini first (it reads whole PDFs). Claude mode already has room.
   const totalChars = all.reduce((n, m) => n + m.content.length, 0);
-  if ((totalChars > 20000 || kbChars > 6000) && !hasImages && modeName !== "claude") {
+  // Fast mode with knowledge files: skip the full read, use only the best-matching parts (≈1 second)
+  if ((totalChars > 20000 || (kbChars > 6000 && modeName !== "fast")) && !hasImages && modeName !== "claude") {
     chain = [
       { p: "gemini", model: GEMINI_MODEL(), label: "Gemini Flash (long document)", budget: 600000 },
       { p: "gemini", model: "gemini-2.5-flash", label: "Gemini 2.5 Flash (long document)", budget: 600000 },
@@ -245,7 +246,8 @@ export default async function handler(req, res) {
     for (step of chain) {
       // Knowledge: Gemini gets the whole files, Claude a big slice, the small free models the best-matching parts
       const kbBudget = !kbDocs.length ? 0 : step.p === "gemini" ? 900000 : step.p === "anthropic" ? 80000 : 6000;
-      const lastUser = [...all].reverse().find((m) => m.role === "user")?.content || "";
+      // search the files using the latest question (plus the one before, for follow-ups like "and the second one?")
+      const lastUser = all.filter((m) => m.role === "user").slice(-2).map((m) => m.content.slice(-1500)).join("\n");
       const kb = kbBlock(kbDocs, lastUser.slice(-3000), kbBudget);
       const system = `${SYSTEM_PROMPT}\n\nToday's date is ${today}.` + memBlock + kb.text + briefRule +
         (step.search ? "\nYou can search the web. Use it for anything recent or factual you are unsure about, and mention the sources (site names or links) at the end." : "") +
